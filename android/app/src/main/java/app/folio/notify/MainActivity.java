@@ -27,13 +27,35 @@ public class MainActivity extends Activity {
                     + "justify-content:center;gap:16px;background:#09090b;color:#d4d4d8;font-family:sans-serif'>"
                     + "<p>連不上網路</p><a style='color:#38bdf8' href='" + BASE_URL + "/dashboard'>重試</a>";
 
+    private FrameLayout root;
     private WebView web;
+    /** 網頁正在載入中（這時畫面空白是正常的，不要當成黑屏處理） */
+    private boolean loading;
 
-    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        // Android 15 起畫面會延伸到狀態列和鍵盤底下，自己留出空間
+        root = new FrameLayout(this);
+        root.setBackgroundColor(BACKGROUND);
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            // 這裡留過就不再往下傳，否則網頁的 safe-area-inset 會再留一次，頂部多一塊空白
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    ? WindowInsets.CONSUMED
+                    : insets.consumeSystemWindowInsets();
+        });
+        setContentView(root);
+
+        // 不用 restoreState：被系統回收後還原的 WebView 常常是一片黑，直接重新開網站比較穩
+        createWebView();
+        web.loadUrl(BASE_URL + "/dashboard");
+    }
+
+    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
+    private void createWebView() {
         web = new WebView(this);
         web.setBackgroundColor(BACKGROUND);
         WebSettings s = web.getSettings();
@@ -54,6 +76,27 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                loading = true;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                loading = false;
+            }
+
+            /** 手機記憶體不夠時系統會砍掉網頁的程序，畫面就變黑；換一個新的 WebView 重新載入 */
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                String url = view.getUrl();
+                root.removeView(view);
+                view.destroy();
+                createWebView();
+                web.loadUrl(url != null && url.startsWith(BASE_URL) ? url : BASE_URL + "/dashboard");
+                return true;
+            }
+
+            @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request.isForMainFrame()) {
                     view.loadDataWithBaseURL(BASE_URL, OFFLINE_PAGE, "text/html", "UTF-8", null);
@@ -61,22 +104,7 @@ public class MainActivity extends Activity {
             }
         });
 
-        // Android 15 起畫面會延伸到狀態列和鍵盤底下，自己留出空間
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(BACKGROUND);
         root.addView(web);
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
-            v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
-            // 這裡留過就不再往下傳，否則網頁的 safe-area-inset 會再留一次，頂部多一塊空白
-            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-                    ? WindowInsets.CONSUMED
-                    : insets.consumeSystemWindowInsets();
-        });
-        setContentView(root);
-
-        if (savedInstanceState != null) web.restoreState(savedInstanceState);
-        else web.loadUrl(BASE_URL + "/dashboard");
     }
 
     private void openExternal(Uri uri) {
@@ -92,6 +120,10 @@ public class MainActivity extends Activity {
         web.onResume();
         // 從系統設定回來時，讓網站重新讀權限狀態
         web.evaluateJavascript("window.dispatchEvent(new Event('folio-app-state'))", null);
+        // 回到 App 時如果網頁是空的（黑屏），重新載入
+        web.evaluateJavascript("document.body ? document.body.childElementCount : 0", v -> {
+            if (!loading && ("0".equals(v) || "null".equals(v))) web.reload();
+        });
     }
 
     @Override
@@ -99,12 +131,6 @@ public class MainActivity extends Activity {
         web.onPause();
         CookieManager.getInstance().flush();
         super.onPause();
-    }
-
-    @Override
-    protected void onSaveInstanceState(Bundle outState) {
-        super.onSaveInstanceState(outState);
-        web.saveState(outState);
     }
 
     @Override
