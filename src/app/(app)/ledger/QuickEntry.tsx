@@ -22,12 +22,13 @@ export function QuickEntry({
     .reverse()
     .find((e) => [e.category_text, e.counterparty, e.memo].some((v) => v?.includes("便當")));
   const [amount, setAmount] = useState(last ? String(Number(last.amount)) : "");
+  const [date, setDate] = useState(todayTW);
   const [pending, start] = useTransition();
   const [result, setResult] = useState<ActionResult>(undefined);
 
   function save() {
     const fd = new FormData();
-    fd.set("occurred_on", todayTW());
+    fd.set("occurred_on", date);
     fd.set("entry_type", "expense");
     fd.set("amount", amount);
     fd.set("account", "現金");
@@ -42,12 +43,26 @@ export function QuickEntry({
     start(async () => setResult(await createAction(fd)));
   }
 
-  const valid = Number(amount) > 0;
+  const valid = Number(amount) > 0 && date.length === 10;
 
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-white/10 bg-black/30 px-4 py-3 backdrop-blur">
       <span className="text-sm font-medium text-white">🍱 便當</span>
-      <span className="text-xs text-zinc-500">現金 · 今天</span>
+      <span className="text-xs text-zinc-500">現金</span>
+      <input
+        type="date"
+        value={date}
+        max={todayTW()}
+        onChange={(e) => setDate(e.target.value)}
+        onClick={(e) => {
+          try { (e.currentTarget as HTMLInputElement & { showPicker?: () => void }).showPicker?.(); } catch {}
+        }}
+        aria-label="日期"
+        className={[
+          "ml-auto cursor-pointer rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 text-xs tabular-nums outline-none [color-scheme:dark] focus:border-white/25",
+          date === todayTW() ? "text-zinc-400" : "text-amber-300",
+        ].join(" ")}
+      />
       <input
         type="number"
         inputMode="numeric"
@@ -57,7 +72,7 @@ export function QuickEntry({
         onChange={(e) => setAmount(e.target.value)}
         placeholder="金額"
         aria-label="便當金額"
-        className="ml-auto w-24 rounded-lg border border-white/10 bg-black/30 px-2.5 py-1.5 text-sm tabular-nums text-rose-300 outline-none focus:border-white/25"
+        className="w-24 rounded-lg border border-white/10 bg-black/30 px-2.5 py-1.5 text-sm tabular-nums text-rose-300 outline-none focus:border-white/25"
       />
       <button
         type="button"
