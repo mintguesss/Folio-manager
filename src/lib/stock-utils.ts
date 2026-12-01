@@ -215,8 +215,9 @@ type QuoteDb = Awaited<ReturnType<typeof createClient>>;
 
 /**
  * 補齊沒抓到報價的日子（例如好幾天沒開股票頁、排程也沒跑）：
- * 每檔「還有持股、或最後一筆報價之後有交易」的股票，從最後一筆報價的隔天補到今天。
- * 已經有的日期不覆蓋。最多往回補 120 天。
+ * 每檔「還有持股、或最後一筆報價之後有交易」的股票，從最後一筆報價那天補到今天。
+ * 最後一筆那天也重寫成正式收盤價（盤中抓的價格之後沒人更新，會一直停在盤中價）。
+ * 最多往回補 120 天。
  */
 export async function backfillQuoteGaps(
   supabase: QuoteDb,
@@ -251,30 +252,31 @@ export async function backfillQuoteGaps(
       if (!lastDate) return; // 從沒抓過的不補整段歷史
       const held = i.qty > 1e-9 || i.lastTrade > lastDate;
       if (!held) return;
-      // 隔一天以上沒報價才需要補
-      const next = new Date(new Date(`${lastDate}T00:00:00Z`).getTime() + 86_400_000).toISOString().slice(0, 10);
-      if (next >= today) return;
-      const from = next < earliest ? earliest : next;
+      if (lastDate >= today) return;
+      // 多抓前幾天，才算得出第一天的前一日收盤
+      const weekBefore = new Date(new Date(`${lastDate}T00:00:00Z`).getTime() - 7 * 86_400_000).toISOString().slice(0, 10);
+      const from = weekBefore < earliest ? earliest : weekBefore;
 
       const yahooSymbols = i.market === "TW" ? [`${i.symbol}.TW`, `${i.symbol}.TWO`] : [i.symbol];
       for (const ys of yahooSymbols) {
         const hist = await fetchDailyHistory(ys, from);
         if (!hist || hist.length === 0) continue;
         const rows = hist
-          .filter((h) => h.date > lastDate)
-          .map((h, idx, arr) => ({
+          .map((h, idx) => ({ ...h, prev: idx > 0 ? hist[idx - 1].close : null }))
+          .filter((h) => h.date >= lastDate)
+          .map((h) => ({
             user_id: userId,
             market: i.market,
             symbol: i.symbol,
             quote_date: h.date,
             close: h.close,
-            prev_close: idx > 0 ? arr[idx - 1].close : null,
+            prev_close: h.prev,
             currency: i.market === "TW" ? "TWD" : "USD",
           }));
         if (rows.length === 0) return;
         const { error } = await supabase
           .from("stock_quotes")
-          .upsert(rows, { onConflict: "user_id,market,symbol,quote_date", ignoreDuplicates: true });
+          .upsert(rows, { onConflict: "user_id,market,symbol,quote_date" });
         if (!error) added += rows.length;
         return;
       }
