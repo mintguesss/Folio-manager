@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { fetchClose } from "@/lib/stock-utils";
+import { backfillQuoteGaps, fetchClose } from "@/lib/stock-utils";
 
 export const maxDuration = 60;
 
@@ -20,9 +20,17 @@ export async function GET(req: NextRequest) {
 
   const { data: trades } = await supabase
     .from("stock_trades")
-    .select("user_id, market, symbol");
+    .select("user_id, market, symbol, side, quantity, trade_date");
 
   if (!trades?.length) return NextResponse.json({ synced: 0, failed: [] });
+
+  // 先補之前漏掉的日子
+  const byUser = new Map<string, typeof trades>();
+  for (const t of trades) byUser.set(t.user_id, [...(byUser.get(t.user_id) ?? []), t]);
+  let backfilled = 0;
+  for (const [userId, list] of byUser) {
+    backfilled += await backfillQuoteGaps(supabase, userId, list).catch(() => 0);
+  }
 
   // One fetch per unique market:symbol, then upsert for each user who holds it
   type Entry = { market: "TW" | "US"; symbol: string; userIds: Set<string> };
@@ -60,5 +68,5 @@ export async function GET(req: NextRequest) {
     synced++;
   }
 
-  return NextResponse.json({ synced, failed, timestamp: new Date().toISOString() });
+  return NextResponse.json({ synced, backfilled, failed, timestamp: new Date().toISOString() });
 }

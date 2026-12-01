@@ -184,6 +184,105 @@ export async function fetchClose(
   return fetchFromTWSE(symbol);
 }
 
+/** Yahoo 的每日收盤價（日期用交易所當地時間） */
+async function fetchDailyHistory(yahooSymbol: string, fromDate: string): Promise<{ date: string; close: number }[] | null> {
+  const p1 = Math.floor(new Date(`${fromDate}T00:00:00Z`).getTime() / 1000);
+  const p2 = Math.floor(Date.now() / 1000);
+  for (const host of ["query1", "query2"]) {
+    try {
+      const url = `https://${host}.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=1d&period1=${p1}&period2=${p2}`;
+      const resp = await fetch(url, {
+        cache: "no-store",
+        headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", Accept: "application/json" },
+      });
+      if (!resp.ok) continue;
+      const r = (await resp.json())?.chart?.result?.[0];
+      if (!r) continue;
+      const offset = Number(r.meta?.gmtoffset ?? 0);
+      const ts: number[] = r.timestamp ?? [];
+      const closes: (number | null)[] = r.indicators?.quote?.[0]?.close ?? [];
+      return ts.flatMap((t, i) => {
+        const c = closes[i];
+        if (c == null || !Number.isFinite(c) || c <= 0) return [];
+        return [{ date: new Date((t + offset) * 1000).toISOString().slice(0, 10), close: Math.round(c * 10000) / 10000 }];
+      });
+    } catch {}
+  }
+  return null;
+}
+
+type QuoteDb = Awaited<ReturnType<typeof createClient>>;
+
+/**
+ * 補齊沒抓到報價的日子（例如好幾天沒開股票頁、排程也沒跑）：
+ * 每檔「還有持股、或最後一筆報價之後有交易」的股票，從最後一筆報價的隔天補到今天。
+ * 已經有的日期不覆蓋。最多往回補 120 天。
+ */
+export async function backfillQuoteGaps(
+  supabase: QuoteDb,
+  userId: string,
+  trades: { market: string; symbol: string; side: string; quantity: number; trade_date: string }[]
+): Promise<number> {
+  type Info = { market: "TW" | "US"; symbol: string; qty: number; lastTrade: string };
+  const info = new Map<string, Info>();
+  for (const t of trades) {
+    const symbol = String(t.symbol ?? "").toUpperCase();
+    if (!symbol) continue;
+    const k = `${t.market}:${symbol}`;
+    const i = info.get(k) ?? { market: t.market as "TW" | "US", symbol, qty: 0, lastTrade: "" };
+    i.qty += (t.side === "SELL" ? -1 : 1) * Number(t.quantity ?? 0);
+    if (t.trade_date > i.lastTrade) i.lastTrade = t.trade_date;
+    info.set(k, i);
+  }
+
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+  const earliest = new Date(Date.now() - 120 * 86_400_000).toISOString().slice(0, 10);
+  let added = 0;
+
+  await Promise.allSettled(
+    Array.from(info.values()).map(async (i) => {
+      const { data: last } = await supabase
+        .from("stock_quotes")
+        .select("quote_date")
+        .eq("user_id", userId).eq("market", i.market).eq("symbol", i.symbol)
+        .order("quote_date", { ascending: false })
+        .limit(1);
+      const lastDate: string | undefined = last?.[0]?.quote_date;
+      if (!lastDate) return; // 從沒抓過的不補整段歷史
+      const held = i.qty > 1e-9 || i.lastTrade > lastDate;
+      if (!held) return;
+      // 隔一天以上沒報價才需要補
+      const next = new Date(new Date(`${lastDate}T00:00:00Z`).getTime() + 86_400_000).toISOString().slice(0, 10);
+      if (next >= today) return;
+      const from = next < earliest ? earliest : next;
+
+      const yahooSymbols = i.market === "TW" ? [`${i.symbol}.TW`, `${i.symbol}.TWO`] : [i.symbol];
+      for (const ys of yahooSymbols) {
+        const hist = await fetchDailyHistory(ys, from);
+        if (!hist || hist.length === 0) continue;
+        const rows = hist
+          .filter((h) => h.date > lastDate)
+          .map((h, idx, arr) => ({
+            user_id: userId,
+            market: i.market,
+            symbol: i.symbol,
+            quote_date: h.date,
+            close: h.close,
+            prev_close: idx > 0 ? arr[idx - 1].close : null,
+            currency: i.market === "TW" ? "TWD" : "USD",
+          }));
+        if (rows.length === 0) return;
+        const { error } = await supabase
+          .from("stock_quotes")
+          .upsert(rows, { onConflict: "user_id,market,symbol,quote_date", ignoreDuplicates: true });
+        if (!error) added += rows.length;
+        return;
+      }
+    })
+  );
+  return added;
+}
+
 export async function syncQuotesForUser(): Promise<{
   synced: number;
   failed: string[];
@@ -194,8 +293,11 @@ export async function syncQuotesForUser(): Promise<{
 
   const { data: trades } = await supabase
     .from("stock_trades")
-    .select("market,symbol")
+    .select("market,symbol,side,quantity,trade_date")
     .eq("user_id", user.id);
+
+  // 先補之前漏掉的日子，再抓最新的（最新的會覆蓋今天）
+  await backfillQuoteGaps(supabase, user.id, trades ?? []).catch(() => 0);
 
   const pairs = new Map<string, { market: "TW" | "US"; symbol: string }>();
   for (const t of trades ?? []) {
