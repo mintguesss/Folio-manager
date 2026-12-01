@@ -1,10 +1,8 @@
 import Link from "next/link";
-import { after } from "next/server";
 import { createClient, getUser } from "@/lib/supabase/server";
 import { syncLatestQuotes } from "@/app/actions/quotes";
-import { fetchUSDTWD, syncQuotesForUser } from "@/lib/stock-utils";
-import { isMarketHours } from "@/lib/market-hours";
-import { MarketHoursRefresh } from "@/components/MarketHoursRefresh";
+import { fetchUSDTWD } from "@/lib/stock-utils";
+import { QuoteAutoSync } from "@/components/QuoteAutoSync";
 import {
   MarketChartsPanel,
   PnlSummaryChart,
@@ -357,31 +355,12 @@ export default async function PositionsPage({
       return line.length > 0 ? [{ symbol: p.symbol, name: p.name, line }] : [];
     });
 
-  // Trigger background quote sync — always sync if any held position has no quote for today,
-  // otherwise respect the throttle threshold to avoid hammering the API.
+  // 有持股缺今天的報價 → 進頁面時由 QuoteAutoSync 去抓，抓完自動更新畫面
   const todayTW = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Taipei" });
   const hasMissingQuote = allRows.some((p) => {
     if (p.quantity <= 0) return false;
     const q = latestQuote.get(key(p.market, p.symbol));
     return !q || q.quote_date < todayTW;
-  });
-  after(async () => {
-    try {
-      const bg = await createClient();
-      const bgUser = await getUser();
-      if (!bgUser) return;
-      if (hasMissingQuote) {
-        await syncQuotesForUser();
-        return;
-      }
-      const { data: recent } = await bg
-        .from("stock_quotes").select("created_at").eq("user_id", bgUser.id)
-        .order("created_at", { ascending: false }).limit(1);
-      const lastMs = recent?.[0]?.created_at
-        ? Date.now() - new Date(recent[0].created_at).getTime() : Infinity;
-      const threshold = isMarketHours() ? 2 * 60_000 : 8 * 3600_000;
-      if (lastMs > threshold) await syncQuotesForUser();
-    } catch {}
   });
 
   // Display rows
@@ -420,7 +399,7 @@ export default async function PositionsPage({
 
   return (
     <div className="space-y-6">
-      <MarketHoursRefresh intervalMs={30000} />
+      <QuoteAutoSync needsSync={hasMissingQuote} />
 
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
